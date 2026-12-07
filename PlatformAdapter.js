@@ -6,6 +6,25 @@ window.PlatformAdapter = (() => {
     let hiddenByHost = false, ready = false, video = false, adResult = "";
     let bannerRequested = false, bannerClosed = false, nextBannerAttempt = 0;
 
+    let hostInsets = {}, layoutRevision = 0, mobileControls = false;
+
+    function updateInsets(insets) {
+        if (!insets) return;
+        const previous = hostInsets;
+        hostInsets = insets;
+        if (["top","right","bottom","left"].some(edge => insets[edge] !== previous[edge])) layoutRevision++;
+    }
+
+    function safeArea() {
+        const style = getComputedStyle(document.getElementById("device-safe-area"));
+        const rect = document.getElementById("canvas").getBoundingClientRect();
+        const edge = name => Math.max(0, Number(hostInsets[name]) || 0, parseFloat(style[name]) || 0);
+        // Fractions of the displayed canvas map CSS pixels to Defold units at any render scale.
+        const w = Math.max(1, rect.width), h = Math.max(1, rect.height);
+        return {left:edge("left")/w, right:edge("right")/w, top:edge("top")/h, bottom:edge("bottom")/h,
+            cornerWidth:mobileControls ? 96/w : 0, cornerHeight:mobileControls ? 48/h : 0};
+    }
+
     async function send(method, params, timeout = 5000) {
         let timer;
         try {
@@ -50,13 +69,24 @@ window.PlatformAdapter = (() => {
     async function init(bridge) {
         if (!bridge || !(bridge.isWebView() || (bridge.isEmbedded() && launch.has("vk_app_id")))) return;
         sdk = bridge;
+        mobileControls = bridge.isWebView() || (launch.get("vk_platform") || "").startsWith("mobile_");
+        layoutRevision++;
         sdk.subscribe(({detail}) => {
+            if (detail.type === "VKWebAppUpdateConfig" || detail.type === "VKWebAppUpdateInsets") {
+                updateInsets(detail.data?.insets);
+            }
             if (detail.type === "VKWebAppViewHide") { hiddenByHost = true; void flush(); }
             if (detail.type === "VKWebAppViewRestore") { hiddenByHost = false; void showBanner(); }
             if (detail.type === "VKWebAppBannerAdClosedByUser") bannerClosed = true;
         });
+        const initialInsets = hostInsets;
         try { await send("VKWebAppInit"); }
         catch { sdk = undefined; return; }
+        if (mobileControls) {
+            void send("VKWebAppGetConfig").then(config => {
+                if (hostInsets === initialInsets) updateInsets(config.insets);
+            }).catch(() => {});
+        }
         try {
             const {keys} = await send("VKWebAppStorageGet", {keys: [storageKey]});
             const entry = keys.find(item => item.key === storageKey);
@@ -88,8 +118,15 @@ window.PlatformAdapter = (() => {
         if (document.hidden) void flush(); else void showBanner();
     });
     window.addEventListener("pagehide", flush);
+    window.addEventListener("orientationchange", () => { layoutRevision++; });
+    document.addEventListener("DOMContentLoaded", () => {
+        if (window.ResizeObserver) {
+            new ResizeObserver(() => { layoutRevision++; }).observe(document.getElementById("device-safe-area"));
+        }
+    });
     return {
-        init, request,
+        init, request, safeArea,
+        get layoutRevision() { return layoutRevision; },
         loaded() { ready = true; void showBanner(); },
         playing(active) { if (active) void showBanner(); },
         read: () => restored,
